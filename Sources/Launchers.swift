@@ -1,7 +1,7 @@
 import AppKit
 import CoreServices
 
-/// The Spotlight launchers in `~/Applications/Orbit`, one app per orbit, kept in step with the config by the
+/// The Spotlight launchers in `~/Applications/Orbit`, a folder of their own, one app per orbit, kept in step with the config by the
 /// installed agent. Each is a copy of the agent's binary whose Info.plist names its orbit (`OrbitTask`). When
 /// launched it asks the agent to toggle that orbit and exits. They are apps because Spotlight ranks applications
 /// first. A launcher is told apart by its id, so a renamed orbit gets a new one and the old one goes.
@@ -10,7 +10,7 @@ enum Launchers {
     static let folder = Build.path(.launchers)
 
     /// Creates missing and outdated launchers and removes those of orbits that are gone. Touches only bundles
-    /// it made (marked `OrbitTask`), and only when running as the installed `~/Applications/Orbit/Orbit.app`.
+    /// it made (marked `OrbitTask`), and only when running as the installed Orbit (`Copies.installed`).
     static func sync(_ orbits: [OrbitSpec]) {
         guard installed else { return }
         // one sync at a time across processes (the agent and `orbit internal sync`); the next one finds nothing to do
@@ -51,9 +51,7 @@ enum Launchers {
     private static var syncing: Process?
     private static var resync = false
 
-    private static var installed: Bool {
-        Bundle.main.bundleURL.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path
-    }
+    private static var installed: Bool { Copies.installed }
 
     /// Launchers to remove (outdated, of orbits that are gone, or left half-built by an interrupted sync) and
     /// orbits without a current launcher.
@@ -68,6 +66,7 @@ enum Launchers {
             if let orbit = orbits.first(where: { $0.id == id }), !current.contains(id),
                app.deletingPathExtension().lastPathComponent == orbit.name,
                plist[Build.Key.mark.rawValue] as? String == orbit.mark.key,
+               plist[Build.Key.agent.rawValue] as? String == Bundle.main.bundlePath,
                plist[Build.Key.commit.rawValue] as? String == Build[.commit] {
                 current.insert(id)
             } else {
@@ -87,7 +86,11 @@ enum Launchers {
         let contents = staging.appending(path: "Contents")
         try fm.createDirectory(at: contents.appending(path: "MacOS"), withIntermediateDirectories: true)
         try fm.createDirectory(at: contents.appending(path: "Resources"), withIntermediateDirectories: true)
-        try fm.copyItem(at: Bundle.main.executableURL!, to: contents.appending(path: "MacOS/orbit-launch"))
+        let executable = contents.appending(path: "MacOS/orbit-launch")
+        try fm.copyItem(at: Bundle.main.executableURL!, to: executable)
+        // A downloaded Orbit's executable carries the download's quarantine, which you cleared for Orbit.app once
+        // with Open Anyway. The copy is Orbit's own work, made here, so it does not ask again for each launcher.
+        removexattr(executable.path, "com.apple.quarantine", 0)
         let agent = (Bundle.main.infoDictionary ?? [:]).filter { $0.key.hasPrefix("Orbit") }      // every `Build.Key`
         let plist = agent.merging([
             "CFBundleIdentifier": "\(Build.identifier).task.\(orbit.id)",
@@ -101,6 +104,7 @@ enum Launchers {
             "LSUIElement": true,
             Build.Key.task.rawValue: orbit.id,
             Build.Key.mark.rawValue: orbit.mark.key,
+            Build.Key.agent.rawValue: Bundle.main.bundlePath,
         ]) { _, own in own }
         try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             .write(to: contents.appending(path: "Info.plist"))

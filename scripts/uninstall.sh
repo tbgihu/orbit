@@ -1,7 +1,8 @@
 #!/bin/zsh
-# Removes all of Orbit's code and data from this Mac: the app, its launchers and the orbit command, the staged
-# update, the clone Orbit was installed from (Info.plist `OrbitSource`, else the clone this script is in), your
-# orbits (orbits.json), settings, privacy permissions, Orbit's signing identity, caches and logs. Apple's
+# Removes all of Orbit's code and data from this Mac: the app (each copy installed, and a downloaded one wherever it
+# was put when this runs from inside it), its launchers and the orbit command, the staged updates, the clone Orbit
+# was installed from (Info.plist `OrbitSource`, else the clone this script is in), your orbits (orbits.json),
+# settings, privacy permissions, Orbit's signing identity, the keys it trusts for updates, caches and logs. Apple's
 # intermediate certificate stays if Orbit added it (`development_identity` in lib.sh), since Xcode uses it too.
 # Runs only when no orbit runs, and asks first.
 #
@@ -38,7 +39,11 @@ orbit_clone() {
     && [[ $(git -C $dir rev-parse --show-toplevel 2>/dev/null) == $dir ]]
 }
 
-clone=$(plutil -extract OrbitSource raw $app/Contents/Info.plist 2>/dev/null) || clone=
+installs=(${(f)"$(orbits)"})                                      # every installed Orbit.app
+clone=
+for found in $installs; do
+  clone=$(plutil -extract OrbitSource raw $found/Contents/Info.plist 2>/dev/null) && break || clone=
+done
 [[ -z $clone ]] && orbit_clone ${0:A:h:h} && clone=${0:A:h:h}
 if [[ -n $clone && ! -e $clone ]]; then
   print "  the clone Orbit was installed from, $(tilde $clone), is gone already"
@@ -48,6 +53,9 @@ elif [[ -n $clone ]] && ! orbit_clone $clone; then
   exit 1
 fi
 [[ -n $clone ]] && clone=${clone:A}
+bundle=${0:A:h:h:h}                                               # a downloaded Orbit.app this script is in
+[[ $bundle == *.app && -n $(plutil -extract OrbitRelease raw $bundle/Contents/Info.plist 2>/dev/null) ]] || bundle=
+[[ -n $bundle && ${installs[(Ie)${bundle:A}]} != 0 ]] && bundle=                 # listed already
 
 if ! $yes; then
   if [[ ! -t 0 ]]; then
@@ -55,10 +63,12 @@ if ! $yes; then
     exit 1
   fi
   print "  This deletes, with no undo:"
-  print "    Orbit's code: $(tilde $dest) (Orbit and its Spotlight launchers), the orbit command, the staged update"
+  print "    Orbit's code: ${(j:, :)${installs/#$HOME/~}}${installs:+, }its Spotlight launchers in $(tilde $launchers)," \
+        "the orbit command, the staged updates"
   [[ -n $clone ]] && print "      and the clone Orbit was installed from, $(tilde $clone), with everything in it"
+  [[ -n $bundle ]] && print "      and $(tilde $bundle)"
   print "    your orbits: $(tilde $config)"
-  print "    Orbit's settings, privacy permissions, signing identity, caches and logs"
+  print "    Orbit's settings, privacy permissions, signing identity, trusted update keys, caches and logs"
   print "  Apple's intermediate certificate stays, since Xcode uses it too."
   read -q "?  Delete all of this? [y/N] " && answer=0 || answer=$?
   print
@@ -67,11 +77,11 @@ fi
 
 lock
 stop_agent
-for bundle in $dest/*.app(N); do $lsregister -u $bundle 2>/dev/null || true; done
+for registered in $launchers/*.app(N) $installs $bundle; do $lsregister -u $registered 2>/dev/null || true; done
 repo=                                                             # the repository of the update worktree
 [[ -e $stage/src ]] && repo=$(git -C $stage/src rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || true
 if linked; then rm -f "${command:?}"; fi
-rm -rf $dest $stage:h $logs $signing:h $runtime
+rm -rf $launchers $installs $caches $logs $signing:h $runtime $bundle
 [[ -n $repo ]] && { git --git-dir=$repo worktree prune 2>/dev/null || true }   # forget the update worktree
 defaults delete $identifier 2>/dev/null || true
 tccutil reset All $identifier >/dev/null 2>&1 || true              # the access granted in Privacy & Security

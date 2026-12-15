@@ -129,10 +129,14 @@ enum Link {
         return done.wait(timeout: .now() + 10) == .success && answer.withLock { $0 }
     }
 
-    /// Starts the agent next to this launcher, or the one this command belongs to, with a request, activating
-    /// nothing. False when Launch Services couldn't.
+    /// Starts the agent this launcher was made by (`Build.Key.agent`), or the one this command belongs to, with a
+    /// request, activating nothing. When that agent is gone, the Orbit Launch Services knows. False when Launch
+    /// Services couldn't.
     static func launch(_ request: URL) -> Bool {
-        let agent = Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "Orbit.app")
+        let beside = Bundle.main.bundleURL.deletingLastPathComponent().appending(path: "Orbit.app")
+        let named = Build[.agent].map { URL(filePath: $0) } ?? (Build[.task] != nil ? beside : Bundle.main.bundleURL)
+        let agent = FileManager.default.fileExists(atPath: named.path) ? named
+            : NSWorkspace.shared.urlForApplication(withBundleIdentifier: Build.identifier) ?? named
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.addsToRecentItems = false

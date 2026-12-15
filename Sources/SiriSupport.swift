@@ -21,6 +21,8 @@ final class SiriSupport {
         case failed
         /// Xcode and the certificate are ready: the next build adds it.
         case adding
+        /// A release build, signed ad hoc, which has no Team ID: only Orbit built from source has Siri support.
+        case fromSource
     }
 
     /// What Xcode was last found to be, and where; nil until the first look.
@@ -30,6 +32,7 @@ final class SiriSupport {
 
     var state: State {
         if Build.siri { return .active }
+        if Build.release { return .fromSource }
         return switch xcode?.state {
         case nil: .looking
         case .missing: .needsXcode
@@ -43,7 +46,7 @@ final class SiriSupport {
     /// Looks for Xcode and the certificate when it matters, that is when this build has no Siri support yet, since
     /// Xcode may have been installed, licensed or updated meanwhile, or the certificate created.
     func look(then: @escaping @MainActor () -> Void) {
-        guard !Build.siri else { return then() }
+        guard !Build.siri, !Build.release else { return then() }
         guard waiting == nil else { waiting?.append(then); return }
         waiting = [then]
         Xcode.find { [weak self] state, app in

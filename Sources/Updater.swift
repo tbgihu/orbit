@@ -29,7 +29,8 @@ enum UpdateState: Equatable {
 }
 
 /// Updates come from the git clone Orbit was built from (Info.plist `OrbitSource`), through its
-/// `scripts/update.sh`, in two halves:
+/// `scripts/update.sh`, or for a release build from GitHub releases, through the `download.sh` it carries. Both
+/// take only what is signed by a key pinned on this Mac, and work in two halves:
 ///
 /// - **prepare**, every 2 h while Orbit runs: fetch, and when the clone's upstream is ahead of this build, build
 ///   that commit into a stage (`Build.Key.stage`). Nothing installed changes.
@@ -67,12 +68,13 @@ final class Updater {
     /// Whether the update script is at work right now, building or installing: its lock names a live process
     /// (`lock` in scripts/lib.sh).
     nonisolated static var busy: Bool {
-        guard let holder = try? String(contentsOfFile: Build.path(.stage).path + ".lock", encoding: .utf8),
+        guard let holder = try? String(contentsOf: Build.path(.installing), encoding: .utf8),
               let pid = pid_t(holder.trimmed) else { return false }
         return kill(pid, 0) == 0
     }
 
-    /// Updates come from a git clone; a copy built from a downloaded ZIP has none.
+    /// Updates come from a git clone, or for a release build from GitHub releases; a copy built from a downloaded
+    /// ZIP has neither.
     var available: Bool { script != nil }
 
     /// Whether to install without asking when nothing would be interrupted (a fresh launch, the last orbit stopping):
@@ -100,8 +102,8 @@ final class Updater {
     private var timer: Timer?
 
     init() {
-        script = Build[.source]
-            .map { URL(filePath: $0).appending(path: "scripts/update.sh") }
+        script = (Build.release ? Bundle.main.url(forResource: "download", withExtension: "sh")
+                                : Build[.source].map { URL(filePath: $0).appending(path: "scripts/update.sh") })
             .flatMap { FileManager.default.isExecutableFile(atPath: $0.path) ? $0 : nil }
     }
 
@@ -136,6 +138,7 @@ final class Updater {
     func start() {
         timer?.invalidate()
         timer = nil
+        setUp()
         poll()
         guard script != nil, Self.mode != .manual || !Build.siri else { return }
         timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in
@@ -164,6 +167,18 @@ final class Updater {
             case .manual: break
             }
         }
+    }
+
+    /// A release build pins the keys it carries and links the orbit command to itself, which `make install` does for
+    /// a build from source, when either is missing: after it was first downloaded, or moved. Only once it is in an
+    /// Applications folder: run from its disk image or where macOS runs a download from, the link would lead
+    /// nowhere once that is gone (`Copies`).
+    private func setUp() {
+        guard Build.release, Copies.installed, let script else { return }
+        let command = Build.path(.command).path, executable = Bundle.main.executablePath
+        let linked = (try? FileManager.default.destinationOfSymbolicLink(atPath: command)) == executable
+        guard !linked || !FileManager.default.fileExists(atPath: Build.path(.signers).path) else { return }
+        try? run(script, ["setup"]).run()
     }
 
     enum Check { case done, available, offline, failed }
@@ -200,7 +215,8 @@ final class Updater {
         running = installed
         let process = run(script, ["prepare"] + (installed ? ["--installed"] : [])) { [weak self] output in
             // a newer version, not this one again with Siri support
-            guard !installed, output.contains("building"), !output.contains("building  \(Build.commit)") else { return }
+            guard !installed, output.contains("building") || output.contains("downloading"),
+                  !output.contains("building  \(Build.commit)") else { return }
             Task { @MainActor in self?.building = true; self?.onBuilding?() }
         }
         process.qualityOfService = .userInitiated

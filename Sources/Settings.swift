@@ -14,6 +14,10 @@ final class Settings: NSObject, NSWindowDelegate {
 
     private let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: true)
     private let mode = NSPopUpButton()
+    /// The channel Orbit was installed from, and where its updates come from: signed commits of the clone, or
+    /// signed releases.
+    private let channel = NSTextField(wrappingLabelWithString: "")
+    private let origin = NSTextField(wrappingLabelWithString: "")
     private let note = NSTextField(wrappingLabelWithString: "")
     /// Download and Install (Manually mode) or Restart to Update. Greyed out while orbits run.
     private let install = NSButton(title: "Download and Install", target: nil, action: nil)
@@ -46,9 +50,16 @@ final class Settings: NSObject, NSWindowDelegate {
         mode.selectItem(at: Updater.Mode.allCases.firstIndex(of: Updater.mode) ?? 0)
         mode.target = self
         mode.action = #selector(changed)
-        note.textColor = .secondaryLabelColor
-        note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        note.preferredMaxLayoutWidth = 240
+        for label in [channel, origin, note] {
+            label.textColor = .secondaryLabelColor
+            label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            label.preferredMaxLayoutWidth = 240
+        }
+        channel.stringValue = Build.release ? "Installed from a release on GitHub."
+            : Build[.source].map { "Installed from a source build in \($0.abbreviatingTilde)." } ?? "Installed from a source build."
+        origin.stringValue = Build.release ? "Updates from signed releases on GitHub."
+            : Build[.source].map { "Updates from signed commits in \($0.abbreviatingTilde)." }
+            ?? "No updates: Orbit was built from a folder that is not a git clone."
         check.target = self
         check.action = #selector(checkNow)
         status.preferredMaxLayoutWidth = 240
@@ -79,6 +90,8 @@ final class Settings: NSObject, NSWindowDelegate {
 
         grid = NSGridView(views: [
             [NSTextField(labelWithString: "Updates:"), mode],
+            [NSGridCell.emptyContentView, channel],
+            [NSGridCell.emptyContentView, origin],
             [NSGridCell.emptyContentView, note],
             [NSGridCell.emptyContentView, progress],
             [NSGridCell.emptyContentView, install],
@@ -204,6 +217,7 @@ final class Settings: NSObject, NSWindowDelegate {
                                  + "creates for free:", "Open Xcode")
         case .failed: ("This version of Xcode couldn’t add Siri & Shortcuts support, so Orbit waits for the next "
                        + "version of Xcode. Details are in \(Runtime.logFile("Orbit").abbreviatingTilde).", nil)
+        case .fromSource: ("Siri & Shortcuts support comes with Orbit built from source, as the README describes.", nil)
         case .adding where !updatesAvailable:
             ("Xcode is ready. Run make install in Orbit’s folder to add Siri & Shortcuts support.", nil)
         case .adding where idle: ("Siri & Shortcuts support is added when no orbit is running.", "Add Now")

@@ -4,6 +4,11 @@
 #   SIGN_ID       codesign identity. Default: an Apple Development certificate if there is one, else Orbit's own
 #                 (scripts/identity.sh) if it exists, else ad hoc.
 #   ORBIT_SOURCE  the clone updates come from. Default: this checkout (update.sh sets it when building in a worktree).
+#   ORBIT_RELEASE when set, a release build (scripts/dmg.sh), of the release channel rather than source
+#                 (Info.plist's OrbitChannel): signed ad hoc with the hardened runtime, updated from
+#                 GitHub releases (scripts/download.sh, which it carries with the keys of scripts/allowed_signers)
+#                 instead of a clone, and the same, byte for byte, from the same commit. It has no Siri support,
+#                 which needs a Team ID.
 #
 # With Xcode and an Apple Development certificate (`xcode` in lib.sh) the build also gets Siri support: the
 # compiler writes down what it knows of the intents, and Xcode's appintentsmetadataprocessor turns that into
@@ -14,6 +19,7 @@
 set -euo pipefail
 cd "${0:A:h}/.."
 
+[[ -n ${ORBIT_RELEASE-} ]] && readonly downloaded=1                # a release build's own stage (lib.sh)
 source scripts/lib.sh
 
 readonly built=build/Orbit.app
@@ -22,7 +28,9 @@ readonly plist=$built/Contents/Info.plist
 # needs. Else Orbit's own identity (identity.sh) if it exists: its keychain is unlocked with the password file, so
 # codesign never prompts. Otherwise sign ad hoc.
 sign_args=() sign_name=
-if [[ -z ${SIGN_ID-} ]] && development=$(development_identity); then
+if [[ -n ${ORBIT_RELEASE-} ]]; then
+  SIGN_ID=- sign_args=(--options runtime)
+elif [[ -z ${SIGN_ID-} ]] && development=$(development_identity); then
   SIGN_ID=${development%% *} sign_name=${development#* }
 elif [[ -z ${SIGN_ID-} && -f $signing/password ]] \
    && security unlock-keychain -p "$(<$signing/password)" $keychain 2>/dev/null; then
@@ -47,11 +55,13 @@ readonly protocols='["AppIntent","EntityQuery","AppEntity","TransientEntity","Ap
 '"_IntentValueRepresentable","_AssistantIntentsProvider","_GenerativeFunctionExtractable","IntentValueQuery","Resolver"]'
 extract=()
 intents=false
+release=()                                                        # the build's own folder, left out of the binary
+[[ -n ${ORBIT_RELEASE-} ]] && release=(-file-prefix-map "$PWD=.")
 
 print "  building  Orbit $(plutil -extract CFBundleShortVersionString raw Support/Info.plist)"
 rm -rf build
 mkdir -p $built/Contents/{MacOS,Resources}
-if developer=$(xcode); then
+if [[ -z ${ORBIT_RELEASE-} ]] && developer=$(xcode); then
   export DEVELOPER_DIR=$developer                                 # Xcode's compiler and SDK, whatever is selected
   mkdir $work
   print -r -- $protocols > $work/protocols.json
@@ -61,7 +71,7 @@ if developer=$(xcode); then
 fi
 compile() {
   swiftc Sources/*.swift -o $built/Contents/MacOS/Orbit -module-name Orbit \
-    -Osize -wmo -swift-version 6 -target $target -framework AppKit $@
+    -Osize -wmo -swift-version 6 -target $target -framework AppKit $release $@
 }
 # This Xcode failed at Siri support. Orbit is built without it, and this Xcode isn't asked again.
 without_intents() {
@@ -115,9 +125,14 @@ for key value in $shared; do plutil -insert $key -string ${value#$HOME/} $plist;
 $intents && plutil -insert OrbitIntents -bool true $plist
 plutil -replace CFBundleVersion -string "$version" $plist
 plutil -insert OrbitCommit -string "$commit" $plist
-[[ -n $origin ]] && plutil -insert OrbitSource -string "$origin" $plist
+plutil -insert OrbitChannel -string ${${ORBIT_RELEASE:+release}:-source} $plist   # `channel_of` in lib.sh
+[[ -n $origin && -z ${ORBIT_RELEASE-} ]] && plutil -insert OrbitSource -string "$origin" $plist
 $built/Contents/MacOS/Orbit internal icon "" $built/Contents/Resources/AppIcon.icns
 cp scripts/lib.sh scripts/uninstall.sh scripts/AppleWWDRCAG3.cer $built/Contents/Resources   # used without the clone
+if [[ -n ${ORBIT_RELEASE-} ]]; then
+  plutil -insert OrbitRelease -string $releases $plist
+  cp scripts/download.sh scripts/allowed_signers $built/Contents/Resources
+fi
 
 codesign --force --sign "$sign_id" $sign_args --timestamp=none $built 2>/dev/null \
   || { print -u2 "  signing with \"$sign_name\" failed${sign_args:+: \`make identity\` recreates Orbit's identity}"

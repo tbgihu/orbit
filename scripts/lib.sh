@@ -1,19 +1,34 @@
 # Shared by the scripts (sourced), and the one place that names what Orbit installs and where.
 
-readonly dest=~/Applications/Orbit
-readonly app=$dest/Orbit.app
+# Where Orbit.app is installed, built from source and downloaded alike: Applications, which an administrator can
+# write to without sudo, else the Applications folder in the home folder for a user who can't. Only these two
+# folders are looked in for another copy (`copies`).
+readonly applications=(/Applications ~/Applications)
+readonly app=$(for folder in $applications; do
+  [[ -w $folder || ! -e $folder && -w $folder:h ]] && { print -r -- $folder/Orbit.app; break }
+done)
+readonly launchers=~/Applications/Orbit                   # the Spotlight launchers, in a folder of their own
+readonly former=$launchers/Orbit.app                      # an Orbit built from source installed beside its launchers
 readonly command=~/.local/bin/orbit                       # the orbit command: a link to the app's executable
 readonly config=~/.config/orbit/orbits.json
 readonly logs=~/Library/Logs/Orbit
-readonly stage=~/Library/Caches/Orbit/update
-readonly unsupported=$stage:h/unsupported                 # the version of Xcode that could not add Siri support
-readonly offered=$stage:h/xcode-offered                   # make install has offered Xcode once, so it won't ask again
-readonly verdict=$stage:h/xcode                           # what `xcode` last found, which Orbit reads
+readonly caches=~/Library/Caches/Orbit
+# Where an update is prepared before it is installed, a folder for each channel, so neither finds the other's:
+# Orbit built from source (update.sh), and a downloaded Orbit (download.sh, which sets `downloaded` first).
+readonly source_stage=$caches/update release_stage=$caches/release
+readonly stage=${${downloaded:+$release_stage}:-$source_stage}
+readonly installing=$caches/install.lock                  # one installer or updater at a time, of either kind
+readonly unsupported=$caches/unsupported                  # the version of Xcode that could not add Siri support
+readonly offered=$caches/xcode-offered                    # make install has offered Xcode once, so it won't ask again
+readonly verdict=$caches/xcode                            # what `xcode` last found, which Orbit reads
 readonly signing=~/Library/"Application Support"/Orbit/signing
 readonly keychain=$signing/orbit.keychain-db
-# The keys an update must be signed by: scripts/allowed_signers as `make install` found it (install.sh), kept here
-# outside the clone, so no commit can change them.
+# The keys an update must be signed by: scripts/allowed_signers as `make install` found it (install.sh), or as the
+# downloaded Orbit.app first brought it (download.sh), kept here outside the clone and the app, so no update can
+# change them.
 readonly signers=$signing:h/allowed_signers
+# Where a downloaded Orbit (a release build, scripts/dmg.sh) gets its updates: the newest GitHub release's files.
+readonly releases=https://github.com/tbgihu/orbit/releases/latest/download
 readonly identifier=io.github.tbgihu.orbit
 readonly runtime=${$(getconf DARWIN_USER_TEMP_DIR)%/}/$identifier     # Orbit's, whatever $TMPDIR says
 readonly lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
@@ -25,21 +40,23 @@ readonly intermediate=${${(%):-%x}:A:h}/AppleWWDRCAG3.cer
 
 # What Orbit itself needs of the above, by its Info.plist key (Sources/Build.swift). build.sh writes them, so
 # nothing is named twice. Paths in the home folder are written relative to it.
-readonly shared=(OrbitIdentifier $identifier OrbitConfig $config OrbitLaunchers $dest OrbitStage $stage
-                 OrbitLogs $logs OrbitLSRegister $lsregister OrbitXcode $xcode_store OrbitXcodeVerdict $verdict)
+readonly shared=(OrbitIdentifier $identifier OrbitConfig $config OrbitApp $applications[1]/Orbit.app
+                 OrbitFallback $applications[2]/Orbit.app OrbitLaunchers $launchers OrbitStage $stage
+                 OrbitInstalling $installing OrbitLogs $logs OrbitLSRegister $lsregister OrbitXcode $xcode_store
+                 OrbitXcodeVerdict $verdict OrbitCommand $command OrbitSigners $signers)
 
 # One installer or updater at a time (shlock removes a lock whose process is gone).
 lock() {
-  mkdir -p $stage:h
+  mkdir -p $caches
   local tries=0
-  until shlock -f $stage.lock -p $$; do
+  until shlock -f $installing -p $$; do
     (( ++tries > 1200 )) && { print -u2 "  another install or update is running"; exit 1 }
     sleep 0.1
   done
 }
 # Releases the lock when the script ends, if it holds it. Set here, at the top level, since an EXIT trap set in a
 # function fires as soon as that function returns.
-trap '[[ -f $stage.lock && $(<$stage.lock) == $$ ]] && rm -f $stage.lock' EXIT
+trap '[[ -f $installing && $(<$installing) == $$ ]] && rm -f $installing' EXIT
 
 # What tells the build at <Orbit.app> from another: its commit, without the "+" of local changes, then " intents"
 # when it has Siri support, that is the intents' metadata and a signature with a Team ID (`development_identity`).
@@ -52,7 +69,8 @@ identity() {
   print -r -- ${commit%+}$siri
 }
 
-installed() { identity $app }
+# The identity of the installed Orbit (`installed_app`).
+installed() { identity $(installed_app) }
 
 # The keychains macOS searches for you, one path per line.
 keychains() { security list-keychains -d user | sed 's/^ *"//; s/"$//' }
@@ -156,25 +174,129 @@ stop_agent() {
   fi
 }
 
-# Whether the orbit command is Orbit's link, wherever it points now.
-linked() { [[ -L $command && $(readlink $command) == $dest/* ]] }
+# The build number of <Orbit.app>, 0 when it has none.
+build_of() { plutil -extract CFBundleVersion raw $1/Contents/Info.plist 2>/dev/null || print 0 }
 
-# Puts <Orbit.app> in place of the installed one (two renames) and registers it, then has it sync the launchers
-# and links the orbit command to it, unless something else has that name.
+# The channel <Orbit.app> was installed from: "release" for a release build (scripts/dmg.sh), downloaded and updated
+# from GitHub releases, or "source" for one built from a clone and updated from it. build.sh records it in
+# Info.plist (OrbitChannel), and each update keeps it, as it is built or downloaded the same way. A release from
+# before that key is told by its OrbitRelease.
+channel_of() {
+  local plist=$1/Contents/Info.plist channel
+  channel=$(plutil -extract OrbitChannel raw $plist 2>/dev/null) \
+    || { plutil -extract OrbitRelease raw $plist >/dev/null 2>&1 && channel=release || channel=source }
+  print -r -- $channel
+}
+
+# Exits, having said how to switch, when an installed Orbit is a release, unless SWITCH=1: building from source
+# replaces a release only when asked to, as each channel has its own updates.
+refuse_switch() {
+  [[ ${SWITCH-} == 1 ]] && return 0
+  local copy
+  for copy in ${(f)"$(orbits)"}; do
+    [[ $(channel_of $copy) == release ]] || continue
+    print -u2 "  Orbit is installed from a release at ${copy/#$HOME/~}, which updates from GitHub: nothing changed."
+    print -u2 "  To switch this Mac to Orbit built from source, run: make install SWITCH=1"
+    exit 1
+  done
+}
+
+# Whether <path> is an Orbit.app, not a launcher.
+orbit_app() {
+  [[ -d $1 && $(plutil -extract CFBundleIdentifier raw $1/Contents/Info.plist 2>/dev/null) == $identifier ]] \
+    && ! plutil -extract OrbitTask raw $1/Contents/Info.plist >/dev/null 2>&1
+}
+
+# Every installed Orbit.app, one path per line, where it belongs first: in an Applications folder, or beside the
+# launchers. A disk image, the Trash, the stage or another folder holds no installed Orbit.
+orbits() {
+  local candidate
+  for candidate in $app $^applications/Orbit.app $former; do
+    if orbit_app $candidate; then print -r -- ${candidate:A}; fi
+  done | awk '!seen[$0]++'
+}
+
+# The installed Orbit.app: the one where it belongs, else the one found first (`orbits`), else where it goes.
+installed_app() { local found=(${(f)"$(orbits)"}); print -r -- ${found[1]:-$app} }
+
+# Every installed Orbit.app but <keep>, one path per line.
+copies() { orbits | grep -vxF -- ${1:A} || true }
+
+# Forgets <Orbit.app> in Launch Services and moves it to the Trash, under a name of its own there.
+retire() {
+  local trash=~/.Trash/${1:t:r}
+  [[ -e $trash.app ]] && trash+=" $(date +%H.%M.%S)"
+  mkdir -p ~/.Trash
+  $lsregister -u $1 2>/dev/null || true
+  mv $1 $trash.app && print "  moved     ${1/#$HOME/~} to the Trash"
+}
+
+# Whether the orbit command is Orbit's link, wherever it points now.
+linked() { [[ -L $command && $(readlink $command) == */Orbit.app/Contents/MacOS/Orbit ]] }
+
+# Links the orbit command to <Orbit.app>, unless something else has that name.
+link_command() {
+  if linked || [[ ! -e $command && ! -L $command ]]; then
+    mkdir -p $command:h
+    ln -sfn $1/Contents/MacOS/Orbit $command
+  fi
+}
+
+# Puts <Orbit.app> in place of the installed one at $app (two renames) and registers it, then has it sync the
+# launchers and links the orbit command to it, unless something else has that name. Never over a release unless
+# SWITCH=1 (`refuse_switch`).
 place() {
   [[ -x $1/Contents/MacOS/Orbit ]] || { print -u2 "  no complete Orbit.app at $1: nothing installed"; exit 1 }
-  mkdir -p $dest
+  [[ -n $app ]] || { print -u2 "  $(unwritable): nothing installed"; exit 1 }
+  refuse_switch
+  mkdir -p $app:h
   rm -rf $app.old
   [[ -d $app ]] && mv $app $app.old
   mv $1 $app
   rm -rf $app.old
-  $lsregister -f -R $dest                                 # before the sync, which tells Siri of the orbits
+  $lsregister -f $app                                     # before the sync, which tells Siri of the orbits
   $app/Contents/MacOS/Orbit internal sync || true
-  if linked || [[ ! -e $command && ! -L $command ]]; then
-    mkdir -p $command:h
-    ln -sfn $app/Contents/MacOS/Orbit $command
-  fi
+  link_command $app
   rm -rf $stage/Orbit.app $stage/commit
-  print "  installed Orbit $(plutil -extract CFBundleShortVersionString raw $app/Contents/Info.plist)"
+  print "  installed Orbit $(plutil -extract CFBundleShortVersionString raw $app/Contents/Info.plist) in ${app/#$HOME/~}"
+  [[ $app == $applications[1]/* ]] || print "  $(unwritable), so Orbit is in ${${app:h}/#$HOME/~} instead"
 }
 
+# Why Orbit is not in /Applications, and what to do about it.
+unwritable() {
+  local user=${USER:-$(id -un)}
+  print -r -- "$applications[1] is not writable by $user: ask an administrator to make $user one in System Settings ›" \
+    "Users & Groups, or to give $user write access to $applications[1]"
+}
+
+# Moves <Orbit.app>, installed where it does not belong (beside the launchers, or in ~/Applications while
+# /Applications is writable), to $app once process <pid> (the agent, which asks for this at launch) has exited,
+# then hands it each <url>. When $app holds an Orbit already, the newer of the two stays, the one in $app when they
+# are the same build, and the other goes to the Trash. Settings, orbits and the pinned keys stay where they are.
+relocate() {
+  local pid=$1 from=${2:A} kept
+  shift 2
+  await_exit $pid
+  lock
+  if [[ -z $app || ${from:A} == ${app:A} ]]; then
+    kept=$from
+  elif orbit_app $app && (( $(build_of $app) >= $(build_of $from) )); then
+    kept=$app
+    retire $from
+  else
+    orbit_app $app && retire $app
+    $lsregister -u $from 2>/dev/null || true
+    mkdir -p $app:h
+    if mv $from $app; then
+      kept=$app
+      print "  moved     Orbit from ${${from:h}/#$HOME/~} to ${${app:h}/#$HOME/~}"
+    else
+      kept=$from
+      print "  could not move Orbit from ${${from:h}/#$HOME/~} to ${${app:h}/#$HOME/~}, so it stays"
+    fi
+  fi
+  $lsregister -f $kept
+  $kept/Contents/MacOS/Orbit internal sync || true            # launchers that start the Orbit kept
+  link_command $kept
+  for url in $@; do open -g -a $kept $url; done
+}

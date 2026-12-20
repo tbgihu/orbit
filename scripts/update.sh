@@ -42,12 +42,12 @@ latest() {
   else
     touch $stage/checked
     rm -f $stage/refused
-    git fetch --quiet 2>/dev/null || { offline=1; print "  could not fetch, so using the commits already here" }
+    git fetch --quiet --no-tags 2>/dev/null || { offline=1; print "  could not fetch, so using the commits already here" }
     local upstream
     target=$(git rev-parse --short=12 HEAD)
-    if upstream=$(git rev-parse --short=12 '@{upstream}' 2>/dev/null) \
-       && ! git merge-base --is-ancestor $upstream $target && trusted $upstream; then   # else local commits: build those
-      target=$upstream
+    if upstream=$(git rev-parse '@{upstream}' 2>/dev/null) \
+       && ! git merge-base --is-ancestor $upstream HEAD && trusted $upstream; then   # else local commits: build those
+      target=${upstream:0:12}
     fi
   fi
   if [[ $have == "$target intents" ]] || xcode >/dev/null; then target+=" intents"; fi
@@ -56,13 +56,23 @@ latest() {
   true
 }
 
+# The full hash of the one commit whose hash starts with <hash>, or nothing. What an update builds, checks and merges is
+# always named this way: git takes a short hash for a tag or branch of that name first, which anyone who can push could
+# make, and a full hash only ever for the commit.
+commit_of() {
+  local found=(${(f)"$(git rev-parse --disambiguate=$1 2>/dev/null)"})
+  found=(${(f)"$(print -l $found | git cat-file --batch-check='%(objecttype) %(objectname)' | sed -n 's/^commit //p')"})
+  (( $#found == 1 )) && print $found
+}
+
 # Whether the clone may fast-forward to <commit>: <commit> follows HEAD, and every commit from HEAD to it is signed
 # by a key in $signers. Git checks each signature itself, with this file and macOS's ssh-keygen named here, so no
 # setting of the clone's counts, and only a good signature by a listed key ("G") passes. Otherwise says why, in
 # Orbit.log with the commit, and in $stage/refused for Settings.
 trusted() {
   local commit why=
-  local verify=(git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=$signers -c gpg.ssh.program=/usr/bin/ssh-keygen)
+  local verify=(git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=$signers -c gpg.ssh.program=/usr/bin/ssh-keygen
+    -c gpg.program=/usr/bin/false -c gpg.x509.program=/usr/bin/false)
   if [[ ! -s $signers ]]; then
     why="no trusted keys are pinned on this Mac. Run make install in Orbit's folder."
   elif ! git merge-base --is-ancestor HEAD $1 2>/dev/null; then
@@ -110,7 +120,7 @@ prepare() {
   print "  building  $target"
   rm -rf $stage/Orbit.app $stage/commit
   git worktree prune                                              # forget one that was deleted, by an uninstall too
-  git worktree add --quiet --detach $stage/src ${target% intents}
+  git worktree add --quiet --detach $stage/src $(commit_of ${target% intents})
   if ! (repo=$PWD; cd $stage/src && ORBIT_SOURCE=$repo scripts/build.sh >/dev/null); then
     git worktree remove --force $stage/src
     print "  could not build $target"
@@ -150,8 +160,9 @@ install() {
   if [[ -d $stage/Orbit.app ]]; then
     local target=$(<$stage/commit)
     # Checked again, whatever prepare found: the clone moves only to a trusted commit.
-    if { git merge-base --is-ancestor ${target% intents} HEAD 2>/dev/null || trusted ${target% intents} } \
-       && git merge --ff-only --quiet ${target% intents} 2>/dev/null; then
+    local commit=$(commit_of ${target% intents})
+    if [[ -n $commit ]] && { git merge-base --is-ancestor $commit HEAD 2>/dev/null || trusted $commit } \
+       && git merge --ff-only --quiet $commit 2>/dev/null; then
       place $stage/Orbit.app
     else
       print "  could not fast-forward to $target, so kept $(installed)"

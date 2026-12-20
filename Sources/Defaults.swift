@@ -41,6 +41,12 @@ enum Defaults {
         set { store.set(newValue, forKey: "updates") }
     }
 
+    /// The prepared build last handed to the installer (`Updater.installsByItself`).
+    static var updateTried: String? {
+        get { store.string(forKey: "updateTried") }
+        set { store.set(newValue, forKey: "updateTried") }
+    }
+
     /// Whether quitting while orbits run asks for confirmation.
     static var askBeforeQuit: Bool {
         get { store.object(forKey: "askBeforeQuit") as? Bool ?? true }

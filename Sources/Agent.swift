@@ -115,6 +115,9 @@ final class Agent: NSObject, NSApplicationDelegate {
     private var launchUndecided = false
     /// Another Orbit is already running, so this one hands over its requests and quits.
     private var duplicate = false
+    /// This Orbit is installed where it does not belong, so it moves there and hands over its requests
+    /// (`Copies.relocate`).
+    private var relocating = false
     /// Quit without asking (logout, shutdown, sleep, a signal, an update restart).
     private var quietQuit = false
 
@@ -122,6 +125,8 @@ final class Agent: NSObject, NSApplicationDelegate {
     func applicationWillFinishLaunching(_ notification: Notification) {
         duplicate = !Runtime.claimInstance()
         guard !duplicate else { return }
+        relocating = Copies.misplaced
+        guard !relocating else { return }
         updatingOnLaunch = updater.installsByItself
         guard !updatingOnLaunch else { return }
         prepare()
@@ -140,6 +145,16 @@ final class Agent: NSObject, NSApplicationDelegate {
         if duplicate {
             handOver(deferred, showWindow: isDefault)
             return
+        }
+        if relocating {
+            let reopen = deferred.isEmpty && isDefault ? [Request.window.url] : deferred
+            if Copies.relocate(reopen: reopen.map(\.absoluteString)) {
+                terminating = true
+                NSApp.terminate(nil)
+                return
+            }
+            relocating = false
+            prepare()
         }
         if updatingOnLaunch, !deferred.isEmpty {
             updater.install(reopen: deferred.map(\.absoluteString))
@@ -171,6 +186,8 @@ final class Agent: NSObject, NSApplicationDelegate {
             receive(URL(string: request).flatMap(Command.init).map { [$0] } ?? [], from: "the socket")
         }, left: { [unowned self] in quitIfIdle() })
         NSApp.mainMenu = mainMenu()
+        if !deferred.isEmpty { receive(deferred.compactMap(Command.init), from: "a URL") }    // a move that failed
+        deferred = []
         updater.onChange = { [weak self] in self?.refresh() }
         updater.start()
 
@@ -226,6 +243,7 @@ final class Agent: NSObject, NSApplicationDelegate {
         launchUndecided = false
         Runtime.log("launched \(person ? "by a person" : "in the background"): \(signal)")
         guard person else { return }
+        if Copies.settle() { return quit(quietly: true) }      // it opened the Orbit to use
         guard updater.installsByItself else { return showWindow() }
         updater.install(reopen: [Request.window.url.absoluteString])
         quit(quietly: true)
@@ -249,7 +267,7 @@ final class Agent: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         let urls = urls.filter { Command(url: $0) != nil }
-        guard !updatingOnLaunch, !duplicate else { deferred += urls; return }
+        guard !updatingOnLaunch, !duplicate, !relocating else { deferred += urls; return }
         receive(urls.compactMap(Command.init), from: "a URL")
     }
 
@@ -274,6 +292,19 @@ final class Agent: NSObject, NSApplicationDelegate {
         let me = getpid()
         guard let other = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
             .first(where: { $0.processIdentifier != me }), let otherURL = other.bundleURL else { NSApp.terminate(nil); return }
+        // Another copy of Orbit runs: a person who opened this one is told which, so the choice of copy is theirs.
+        // Only one runs, so switching to this one's channel waits until the other has quit (`Copies.settle`).
+        if showWindow, otherURL.standardizedFileURL != Bundle.main.bundleURL.standardizedFileURL {
+            let running = Copies.read(otherURL)?.channel ?? Build.channel
+            let alert = NSAlert()
+            alert.messageText = "Another Orbit is running"
+            alert.informativeText = "Orbit in \(Copies.tilde(otherURL.deletingLastPathComponent())) is running, so it "
+                + "opens instead of this one. " + (running == Build.channel ? "To choose which Orbit to keep, "
+                    : "It is \(running.kind), and this one is \(Build.channel.kind): to switch, ")
+                + "quit Orbit from its menu, then open this one again."
+            NSApp.bringToFront()
+            alert.runModal()
+        }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = showWindow
         let done: @Sendable (NSRunningApplication?, (any Error)?) -> Void = { _, _ in
